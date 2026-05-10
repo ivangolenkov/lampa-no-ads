@@ -8,6 +8,7 @@ var HOST = process.env.HOST || '0.0.0.0';
 var PORT = Number(process.env.PORT || 8090);
 var LOG_DIR = path.join(__dirname, 'logs');
 var LOG_FILE = path.join(LOG_DIR, 'lampa-no-ads.jsonl');
+var REQUEST_LOG_FILE = path.join(LOG_DIR, 'server-requests.jsonl');
 var MAX_BODY_SIZE = 5 * 1024 * 1024;
 
 function ensureLogDir() {
@@ -42,6 +43,29 @@ function appendEntries(entries, req) {
   }
 
   fs.appendFileSync(LOG_FILE, lines.join('\n') + '\n');
+}
+
+function appendRequest(req, extra) {
+  ensureLogDir();
+
+  var entry = {
+    receivedAt: new Date().toISOString(),
+    remoteAddress: req.socket && req.socket.remoteAddress || '',
+    method: req.method,
+    url: req.url,
+    headers: req.headers,
+    extra: extra || null
+  };
+
+  fs.appendFileSync(REQUEST_LOG_FILE, JSON.stringify(entry) + '\n');
+}
+
+function resetLogs(req, res) {
+  ensureLogDir();
+  fs.writeFileSync(LOG_FILE, '');
+  fs.writeFileSync(REQUEST_LOG_FILE, '');
+  appendRequest(req, { type: 'logs-reset' });
+  send(res, 200, { ok: true, logFile: LOG_FILE, requestLogFile: REQUEST_LOG_FILE });
 }
 
 function normalizePayload(body) {
@@ -83,18 +107,19 @@ function handleLog(req, res) {
   });
 }
 
-function handlePlugin(req, res) {
-  var file = path.join(__dirname, 'plugin.js');
+function handlePlugin(req, res, filename) {
+  var file = path.join(__dirname, filename);
 
   fs.readFile(file, 'utf8', function (err, content) {
     if (err) {
-      send(res, 404, { ok: false, error: 'plugin.js not found' });
+      send(res, 404, { ok: false, error: filename + ' not found' });
       return;
     }
 
     var requestHost = req.headers.host || ('localhost:' + PORT);
     var endpoint = 'http://' + requestHost + '/log';
     content = content.replace("var LOG_ENDPOINT = 'http://YOUR_COMPUTER_IP:8090/log';", "var LOG_ENDPOINT = '" + endpoint + "';");
+    appendRequest(req, { type: 'plugin-served', file: filename, endpoint: endpoint, bytes: Buffer.byteLength(content, 'utf8') });
 
     res.writeHead(200, {
       'Access-Control-Allow-Origin': '*',
@@ -108,6 +133,10 @@ function handlePlugin(req, res) {
 var server = http.createServer(function (req, res) {
   var pathname = (req.url || '').split('?')[0];
 
+  if (!(req.method === 'GET' && pathname === '/plugin.js')) {
+    appendRequest(req, { type: 'request' });
+  }
+
   if (req.method === 'OPTIONS') {
     send(res, 204, {});
     return;
@@ -118,8 +147,23 @@ var server = http.createServer(function (req, res) {
     return;
   }
 
+  if ((req.method === 'POST' || req.method === 'GET') && pathname === '/reset-logs') {
+    resetLogs(req, res);
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/plugin.js') {
-    handlePlugin(req, res);
+    handlePlugin(req, res, 'plugin.js');
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/plugin-diagnostic.js') {
+    handlePlugin(req, res, 'plugin.js');
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/plugin-blocker.js') {
+    handlePlugin(req, res, 'plugin-blocker.js');
     return;
   }
 
