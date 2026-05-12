@@ -38,10 +38,23 @@
     return false;
   }
 
+  function isAdManagerRequest(url) {
+    return new RegExp(join(['\\/', 'api', '\\/', 'a', 'd', '\\/', 'va', 'st', '(?:\\?|#|$)']), 'i').test(text(url));
+  }
+
+  function isJsonRequest(url) {
+    url = text(url);
+
+    return isAdManagerRequest(url) ||
+      new RegExp(join(['\\/', 'api', '\\/', 'a', 'd', '\\/', 'stat', '\\?']), 'i').test(url) ||
+      new RegExp(join(['\\/', 'api', '\\/', 'metric', '\\/', 'stat', '\\?']), 'i').test(url) ||
+      new RegExp(join(['\\/', 'api', '\\/', 'metric', '\\/', 'histogram', '\\?']), 'i').test(url);
+  }
+
   function isTargetRequest(url) {
     url = text(url);
 
-    return new RegExp(join(['\\/', 'api', '\\/', 'a', 'd', '\\/', 'va', 'st', '(?:\\?|#|$)']), 'i').test(url) ||
+    return isAdManagerRequest(url) ||
       new RegExp(join(['\\/', 'api', '\\/', 'a', 'd', '\\/', 'stat', '\\?']), 'i').test(url) ||
       new RegExp(join(['\\/', 'api', '\\/', 'metric', '\\/', 'stat', '\\?[^#]*method=', 'a', 'd', '_manager_get']), 'i').test(url) ||
       new RegExp(join(['a', 'd', 's', '\\.', 'between', 'digital', '\\.', 'com', '\\/', 'adv']), 'i').test(url) ||
@@ -60,8 +73,15 @@
     return new RegExp(join(['api', '\\.', 'lampa', '\\.', 'stream', '\\/veoveo\\/']), 'i').test(text(url));
   }
 
-  function removeVastFields(value) {
+  function removeVastFields(value, seen, depth) {
     if (!value || typeof value !== 'object') return false;
+    if (value === window || value.nodeType || depth > 20) return false;
+
+    seen = seen || [];
+    depth = depth || 0;
+
+    if (seen.indexOf(value) !== -1) return false;
+    seen.push(value);
 
     var changed = false;
 
@@ -77,7 +97,7 @@
       }
 
       for (var key in value) {
-        if (Object.prototype.hasOwnProperty.call(value, key)) changed = removeVastFields(value[key]) || changed;
+        if (Object.prototype.hasOwnProperty.call(value, key)) changed = removeVastFields(value[key], seen, depth + 1) || changed;
       }
     } catch (e) {}
 
@@ -85,12 +105,13 @@
   }
 
   function sanitizeResponse(data) {
-    if (!data || !data.params) return false;
+    if (!data) return false;
 
-    var url = data.params.url || '';
-    if (!isVeoveoResponse(url)) return false;
+    var url = data.params && data.params.url || '';
+    var changed = removeVastFields(data.data) || removeVastFields(data);
+    if (!changed && !isVeoveoResponse(url)) return false;
 
-    if (removeVastFields(data.data)) {
+    if (changed) {
       state.blockedRequests++;
       log('vast fields removed', url);
       return true;
@@ -99,11 +120,22 @@
     return false;
   }
 
+  function isConnected(node) {
+    try {
+      if (!node) return false;
+      if (typeof node.isConnected === 'boolean') return node.isConnected;
+      return !!(document.documentElement && document.documentElement.contains(node));
+    } catch (e) {
+      return false;
+    }
+  }
+
   function isTargetNode(node) {
     if (!node || node.nodeType !== 1) return false;
 
     try {
-      if (node.matches && node.matches('.ad-video-block, .ad-video-block__status, .ad-video-block__vast, .ad-video-block__vast *')) return true;
+      if (node.matches && node.matches('.ad-preroll, .ad-preroll *, .ad-video-block, .ad-video-block__status, .ad-video-block__vast, .ad-video-block__vast *')) return true;
+      if (node.classList && node.classList.contains('ad-preroll')) return true;
       if (node.classList && node.classList.contains('ad-video-block__vast')) return true;
       if (node.classList && node.classList.contains('ad-video-block__status')) return true;
     } catch (e) {}
@@ -115,6 +147,8 @@
     if (!node || node.nodeType !== 1) return false;
 
     try {
+      if (node.matches && node.matches('.ad-preroll')) return true;
+      if (node.classList && node.classList.contains('ad-preroll')) return true;
       if (node.matches && node.matches('.ad-video-block')) return true;
       if (node.classList && node.classList.contains('ad-video-block')) return true;
     } catch (e) {}
@@ -126,16 +160,22 @@
     if (!node || node.nodeType !== 1) return false;
 
     try {
-      if (node.querySelector && node.querySelector('.ad-video-block__status, .ad-video-block__vast')) return true;
-      if (node.matches && node.matches('.ad-video-block__status, .ad-video-block__vast')) return true;
-      if (node.className && /ad-video-block|vast/i.test(String(node.className))) return true;
+      if (node.querySelector && node.querySelector('.ad-preroll, .ad-video-block__status, .ad-video-block__vast')) return true;
+      if (node.matches && node.matches('.ad-preroll, .ad-video-block__status, .ad-video-block__vast')) return true;
+      if (node.className && /ad-preroll|ad-video-block|vast/i.test(String(node.className))) return true;
     } catch (e) {}
 
     return false;
   }
 
-  function emptyResponse() {
+  function emptyResponse(url) {
+    if (isAdManagerRequest(url)) return '{"ad":[]}';
+    if (isJsonRequest(url)) return '{"status":200,"ad":[]}';
     return '<?xml version="1.0" encoding="UTF-8"?><VAST version="3.0"></VAST>';
+  }
+
+  function emptyContentType(url) {
+    return isJsonRequest(url) ? 'application/json;charset=utf-8' : 'application/xml;charset=utf-8';
   }
 
   function blockRequest(url) {
@@ -176,10 +216,11 @@
 
     try {
       if (node.closest) {
-        unit = node.closest('.ad-video-block') || node.closest('.ad-video-block__vast') || node;
+        unit = node.closest('.ad-preroll') || node.closest('.ad-video-block') || node.closest('.ad-video-block__vast') || node;
       }
     } catch (e) {}
 
+    if (!isConnected(unit)) return false;
     if (isAdBlock(unit) && !hasVastMarker(unit)) return false;
 
     try {
@@ -210,10 +251,10 @@
       var url = typeof input === 'string' ? input : input && input.url;
 
       if (blockRequest(url)) {
-        return Promise.resolve(new Response(emptyResponse(), {
+        return Promise.resolve(new Response(emptyResponse(url), {
           status: 200,
           statusText: 'OK',
-          headers: { 'Content-Type': 'application/xml; charset=utf-8' }
+          headers: { 'Content-Type': emptyContentType(url) }
         }));
       }
 
@@ -232,7 +273,7 @@
 
       if (isTargetRequest(url)) {
         this.__lampaNoAdsBlocked = true;
-        arguments[1] = 'data:application/xml;charset=utf-8,' + encodeURIComponent(emptyResponse());
+        arguments[1] = 'data:' + emptyContentType(url) + ',' + encodeURIComponent(emptyResponse(url));
       }
 
       return original.xhrOpen.apply(this, arguments);
@@ -321,13 +362,26 @@
     });
   }
 
+  function injectStyles() {
+    if (!document.documentElement || document.getElementById(PLUGIN_ID + '-style')) return;
+
+    try {
+      var style = document.createElement('style');
+      style.id = PLUGIN_ID + '-style';
+      style.textContent = '.ad-preroll,.ad-video-block{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}';
+      document.documentElement.appendChild(style);
+    } catch (e) {}
+  }
+
   function patchLampaListener() {
     if (!window.Lampa || !Lampa.Listener || !Lampa.Listener.send || original.listenerSend) return false;
 
     original.listenerSend = Lampa.Listener.send;
 
     Lampa.Listener.send = function (name, data) {
-      if (name === 'request_secuses') sanitizeResponse(data);
+      var url = data && data.params && data.params.url || '';
+
+      if (/^request_/i.test(String(name)) || isVeoveoResponse(url)) sanitizeResponse(data);
       return original.listenerSend.apply(this, arguments);
     };
 
@@ -350,7 +404,8 @@
     return window.Promise ? Promise.resolve(value) : value;
   }
 
-  function VastPlayerStub() {
+  function VastPlayerStub(container) {
+    this.container = container;
     this.ready = true;
     this.__lampaNoAdsHandlers = {};
   }
@@ -362,10 +417,26 @@
   };
 
   VastPlayerStub.prototype.once = function (name, handler) {
-    return this.on(name, handler);
+    var self = this;
+
+    function onceHandler() {
+      self.off(name, onceHandler);
+      return handler.apply(this, arguments);
+    }
+
+    return this.on(name, onceHandler);
   };
 
-  VastPlayerStub.prototype.off = function () {
+  VastPlayerStub.prototype.off = function (name, handler) {
+    if (!name) this.__lampaNoAdsHandlers = {};
+    else if (!handler) delete this.__lampaNoAdsHandlers[name];
+    else {
+      var handlers = this.__lampaNoAdsHandlers[name] || [];
+      for (var i = handlers.length - 1; i >= 0; i--) {
+        if (handlers[i] === handler) handlers.splice(i, 1);
+      }
+    }
+
     return this;
   };
 
@@ -390,8 +461,12 @@
   };
 
   VastPlayerStub.prototype.startAd = function () {
+    var self = this;
+
     log('vast player start skipped');
-    this.emit('AdStopped');
+    setTimeout(function () {
+      self.emit('AdStopped');
+    }, 0);
     return makeResolved(this);
   };
 
@@ -458,7 +533,7 @@
     if (!document.querySelectorAll) return;
 
     try {
-      var nodes = document.querySelectorAll('.ad-video-block, .ad-video-block__status, .ad-video-block__vast');
+      var nodes = document.querySelectorAll('.ad-preroll, .ad-video-block, .ad-video-block__status, .ad-video-block__vast');
       for (var i = 0; i < nodes.length; i++) removeTargetUnit(nodes[i]);
     } catch (e) {}
   }
@@ -491,6 +566,7 @@
     state.earlyReady = true;
     state.earlyReason = reason || 'early';
 
+    injectStyles();
     patchFetch();
     patchXhr();
     patchSetAttribute();
@@ -563,6 +639,7 @@
       isTargetRequest: isTargetRequest
     };
 
+    startEarly('init');
     scheduleStart();
     listenPlayerStart();
     log('loaded passively');
