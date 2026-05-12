@@ -35,10 +35,7 @@
   }
 
   function isTargetScript(url) {
-    url = text(url);
-
-    return new RegExp(join(['\\/', 'ven', 'der', '\\/', 'va', 'st', '\\/', 'va', 'st', '\\.', 'js', '(?:\\?|#|$)']), 'i').test(url) ||
-      new RegExp(join(['\\/', 'ven', 'dor', '\\/', 'va', 'st', '\\/', 'va', 'st', '\\.', 'js', '(?:\\?|#|$)']), 'i').test(url);
+    return false;
   }
 
   function isTargetRequest(url) {
@@ -54,7 +51,52 @@
       new RegExp(join(['intcdn\\d+\\.', 'a', 'd', 's', '\\.', 'between', 'digital', '\\.', 'com', '\\/']), 'i').test(url) ||
       new RegExp(join(['vh-', 'a', 'd', 'fox-converted']), 'i').test(url) ||
       new RegExp(join(['yandex', '\\.', 'ru', '\\/', 'a', 'd', 'fox']), 'i').test(url) ||
-      new RegExp(join(['pixels', '\\.', 'getshop', '\\.', 'tv', '\\/', 'ctvh', '\\/', 'impression']), 'i').test(url);
+      new RegExp(join(['pixels', '\\.', 'getshop', '\\.', 'tv', '\\/', 'ctvh', '\\/', 'impression']), 'i').test(url) ||
+      new RegExp(join(['vast', '\\.', 'ufouxbwn', '\\.', 'com', '\\/vast', '\\.', 'php']), 'i').test(url) ||
+      new RegExp(join(['\\/vast', '\\.', 'php', '\\?[^#]*(partner_id|shema=vast|schema=vast)']), 'i').test(url);
+  }
+
+  function isVeoveoResponse(url) {
+    return new RegExp(join(['api', '\\.', 'lampa', '\\.', 'stream', '\\/veoveo\\/']), 'i').test(text(url));
+  }
+
+  function removeVastFields(value) {
+    if (!value || typeof value !== 'object') return false;
+
+    var changed = false;
+
+    try {
+      if (Object.prototype.hasOwnProperty.call(value, 'vast_url')) {
+        delete value.vast_url;
+        changed = true;
+      }
+
+      if (Object.prototype.hasOwnProperty.call(value, 'vast_msg')) {
+        delete value.vast_msg;
+        changed = true;
+      }
+
+      for (var key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) changed = removeVastFields(value[key]) || changed;
+      }
+    } catch (e) {}
+
+    return changed;
+  }
+
+  function sanitizeResponse(data) {
+    if (!data || !data.params) return false;
+
+    var url = data.params.url || '';
+    if (!isVeoveoResponse(url)) return false;
+
+    if (removeVastFields(data.data)) {
+      state.blockedRequests++;
+      log('vast fields removed', url);
+      return true;
+    }
+
+    return false;
   }
 
   function isTargetNode(node) {
@@ -279,6 +321,118 @@
     });
   }
 
+  function patchLampaListener() {
+    if (!window.Lampa || !Lampa.Listener || !Lampa.Listener.send || original.listenerSend) return false;
+
+    original.listenerSend = Lampa.Listener.send;
+
+    Lampa.Listener.send = function (name, data) {
+      if (name === 'request_secuses') sanitizeResponse(data);
+      return original.listenerSend.apply(this, arguments);
+    };
+
+    return true;
+  }
+
+  function patchLampaListenerLater() {
+    var attempts = 0;
+
+    function bind() {
+      attempts++;
+      if (patchLampaListener()) return;
+      if (attempts < 80) setTimeout(bind, 250);
+    }
+
+    bind();
+  }
+
+  function makeResolved(value) {
+    return window.Promise ? Promise.resolve(value) : value;
+  }
+
+  function VastPlayerStub() {
+    this.ready = true;
+    this.__lampaNoAdsHandlers = {};
+  }
+
+  VastPlayerStub.prototype.on = function (name, handler) {
+    if (!this.__lampaNoAdsHandlers[name]) this.__lampaNoAdsHandlers[name] = [];
+    if (typeof handler === 'function') this.__lampaNoAdsHandlers[name].push(handler);
+    return this;
+  };
+
+  VastPlayerStub.prototype.once = function (name, handler) {
+    return this.on(name, handler);
+  };
+
+  VastPlayerStub.prototype.off = function () {
+    return this;
+  };
+
+  VastPlayerStub.prototype.emit = function (name) {
+    var handlers = this.__lampaNoAdsHandlers[name] || [];
+    var args = Array.prototype.slice.call(arguments, 1);
+
+    for (var i = 0; i < handlers.length; i++) {
+      try {
+        handlers[i].apply(this, args);
+      } catch (e) {}
+    }
+
+    return this;
+  };
+
+  VastPlayerStub.prototype.load = function () {
+    state.blockedRequests++;
+    log('vast player load skipped');
+    this.emit('ready');
+    return makeResolved(this);
+  };
+
+  VastPlayerStub.prototype.startAd = function () {
+    log('vast player start skipped');
+    this.emit('AdStopped');
+    return makeResolved(this);
+  };
+
+  VastPlayerStub.prototype.stopAd = function () {
+    return makeResolved(this);
+  };
+
+  VastPlayerStub.prototype.pauseAd = function () {
+    return makeResolved(this);
+  };
+
+  VastPlayerStub.prototype.resumeAd = function () {
+    return makeResolved(this);
+  };
+
+  function installVastPlayerStub() {
+    if (original.vastPlayerStubbed) return;
+
+    original.vastPlayerStubbed = true;
+
+    try {
+      original.vastPlayer = window.VASTPlayer;
+
+      Object.defineProperty(window, 'VASTPlayer', {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          return VastPlayerStub;
+        },
+        set: function (value) {
+          original.vastPlayer = value;
+          log('vast player replaced');
+        }
+      });
+    } catch (e) {
+      window.VASTPlayer = VastPlayerStub;
+    }
+
+    log('vast player stub installed');
+  }
+
   function patchNodeInsertion() {
     if (!window.Node || original.appendChild) return;
 
@@ -342,6 +496,8 @@
     patchSetAttribute();
     patchScriptSrc();
     patchNodeInsertion();
+    patchLampaListenerLater();
+    installVastPlayerStub();
     observeTargetUnits();
     scheduleSweeps();
 
